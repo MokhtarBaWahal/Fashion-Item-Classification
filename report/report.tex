@@ -1,0 +1,171 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1.9cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{multicol}
+\usepackage{multirow}
+
+\hypersetup{colorlinks=true,linkcolor=black,urlcolor=blue}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.35em}
+\captionsetup{font=small,skip=4pt}
+\renewcommand{\arraystretch}{1.10}
+
+\title{\textbf{ANN Final Project: Efficient Clothing Retrieval on FashionMNIST}\vspace{-0.4em}}
+\author{Mokhtar Ba Wahal \quad American University in Cairo}
+\date{June 2026}
+
+\begin{document}
+\maketitle
+\vspace{-1.2em}
+
+Three tasks are addressed on FashionMNIST (10 classes, $28{\times}28$ greyscale): \textbf{Part A} compares two classification backbones; \textbf{Part B} trains the selected backbone for image retrieval; \textbf{Part C} compresses the retrieval model via pruning and distillation. The distilled student retains 89.8\,\% of teacher Recall@1 at 71.7\,\% fewer FLOPs.
+
+\section*{1.\; Part A — Classification: Standard vs.\ Separable CNN}
+
+\textbf{Architectures.} Both models share the same macro-structure (three stages, global average pooling, linear head). \texttt{StandardCNN} uses standard $3{\times}3$ Conv2d. \texttt{SeparableCNN} replaces each block with a depthwise $3{\times}3$ convolution ($\text{groups}=C_\text{in}$) followed by a pointwise $1{\times}1$ convolution, reducing cost from $C_\text{in}{\cdot}C_\text{out}{\cdot}k^2$ to $C_\text{in}{\cdot}k^2{+}C_\text{in}{\cdot}C_\text{out}$ \cite{chollet2017,howard2017}. Both trained 30 epochs, AdamW ($\alpha{=}2{\times}10^{-3}$, $\lambda{=}5{\times}10^{-4}$), cosine decay with 3-epoch warmup, label smoothing $\epsilon{=}0.1$, random flip + crop augmentation.
+
+\begin{table}[h]
+\centering\footnotesize
+\caption{Part A results. SeparableCNN is selected for Part B.}
+\label{tab:parta}
+\begin{tabular}{lccccr}
+\toprule
+\textbf{Model} & \textbf{Acc} & \textbf{F1} & \textbf{Params} & \textbf{FLOPs} & \textbf{ms/img} \\
+\midrule
+StandardCNN  & 0.8600 & 0.8576 & 93{,}962 & 7{,}452{,}416 & 0.372 \\
+SeparableCNN & \textbf{0.8955} & \textbf{0.8951} & \textbf{31{,}338} & \textbf{1{,}832{,}704} & 0.963 \\
+\midrule
+\multicolumn{2}{l}{Reduction} && \multicolumn{2}{c}{$-66.6\,\%$ params \;/\; $-75.4\,\%$ FLOPs} & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Methodological note.} The comparison is not fully controlled: SeparableCNN introduces BatchNorm after each sub-layer, while StandardCNN has none. The 3.6\,pp accuracy gap may partly reflect regularisation rather than the convolution factorisation. A fair ablation would add BatchNorm to StandardCNN; this was not done. The efficiency gains (FLOPs, params) are unambiguously due to the separable factorisation. The latency reversal (0.963\,ms vs.\ 0.372\,ms) reflects poor CPU optimisation of grouped convolutions — the FLOPs advantage does not translate to wall-clock speedup on standard CPU without mobile-specific backends.
+
+\section*{2.\; Part B — Metric Learning Retrieval}
+
+The classification head is replaced with a $128{\to}128$ embedding head and fine-tuned with batch-hard triplet loss \cite{hermans2017,schroff2015}:
+\[
+\mathcal{L} = \tfrac{1}{|\mathcal{A}|}\textstyle\sum_{i\in\mathcal{A}} \bigl[\|e_i{-}e_{p^*}\|_2 - \|e_i{-}e_{n^*}\|_2 + 0.5\bigr]_+
+\]
+A \texttt{ClassBalancedSampler} ensures $P{=}10$ classes $\times$ $K{=}8$ images per batch. Training: 45 epochs, AdamW ($3{\times}10^{-4}$, $\lambda{=}10^{-4}$), 5-epoch warmup, gradient clipping ($\|\nabla\|{\leq}5$), random flip + crop.
+
+\begin{table}[h]
+\centering\footnotesize
+\caption{Part B ablation. Lighter augmentation and more epochs were critical.}
+\label{tab:partb}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Configuration} & \textbf{R@1} & \textbf{R@5} \\
+\midrule
+Baseline (Adam, no aug, 30 ep)       & 0.8680 & 0.9530 \\
++ AdamW + grad clip + aug (30 ep)    & 0.8640 & ---    \\
++ lighter aug + 45 ep (final)        & \textbf{0.8745} & \textbf{0.9540} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{embedding_tsne.png}
+\caption{t-SNE of Part B embeddings (2\,000 eval samples). Ellipses show 1-$\sigma$ contours. Trouser, Bag, and Sandal are cleanly separated; Dress/Shirt/Coat/T-shirt overlap, reflecting genuine greyscale ambiguity.}
+\label{fig:tsne}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.78\linewidth]{retrieval_examples.png}
+\caption{Top-5 nearest neighbours for eight queries. Green = correct, red = error. Sneaker/Ankle-boot is the hardest pair; Coat, Pullover, Dress are retrieved near-perfectly.}
+\label{fig:retrieval}
+\end{figure}
+
+\section*{3.\; Part C — Compression}
+
+\subsection*{3.1\; Magnitude Pruning}
+
+Global L1-unstructured pruning (\texttt{torch.nn.utils.prune}) followed by 5-epoch triplet fine-tuning, evaluated at five sparsity levels.
+
+\textbf{FLOPs caveat.} Estimated FLOPs scale linearly with surviving weights — a \textit{theoretical} saving only. Unstructured pruning does not reduce real inference FLOPs on standard dense kernels; sparse-kernel support (cuSPARSE, XNNPACK) is required to realise the saving.
+
+\begin{table}[h]
+\centering\footnotesize
+\caption{Pruning sweep. Est.\ FLOPs are theoretical (sparse weights, dense kernels). Recommended: 50\,\%.}
+\label{tab:pruning}
+\begin{tabular}{rcccc}
+\toprule
+\textbf{Sparsity} & \textbf{R@1} & \textbf{Nonzero params} & \textbf{Theor.\ FLOPs} & \textbf{R@1 drop} \\
+\midrule
+  0\,\% & 0.8745 & 46{,}560 & 1{,}847{,}808 & $+$0.0000 \\
+ 30\,\% & 0.8655 & 32{,}966 & 1{,}308{,}308 & $-$0.0090 \\
+ 50\,\% & 0.8720 & 23{,}904 &   948{,}668   & $-$0.0025 \\
+ 70\,\% & 0.8535 & 14{,}842 &   589{,}028   & $-$0.0210 \\
+ 90\,\% & 0.1020 &  5{,}779 &   229{,}348   & $-$0.7725 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Three regimes: at 50\,\% fine-tuning recovers nearly all quality ($-$0.25\,pp); at 70\,\% representational capacity begins to degrade; at 90\,\% the model collapses to near-random performance (R@1\,$\approx$\,0.10, the 10-class chance baseline). \textbf{Recommended: 50\,\%} sparsity.
+
+\subsection*{3.2\; Knowledge Distillation}
+
+Teacher: SeparableCNN (46{,}560 params). Student: \texttt{CompactSeparableCNN} — same architecture, halved channels (16-32-64), 16{,}688 params. Loss:
+\[
+\mathcal{L} = 0.3\,\mathcal{L}_\text{triplet} + 0.3\,\mathcal{L}_\text{MSE} + 0.4\,\mathcal{L}_\text{RKD}
+\]
+RKD-Distance \cite{park2019} preserves the teacher's pairwise distance structure rather than absolute embedding positions — more robust when the student lacks capacity to match teacher coordinates exactly. Trained 35 epochs, Adam ($5{\times}10^{-4}$), cosine decay.
+
+\begin{table}[h]
+\centering\footnotesize
+\caption{Distillation summary.}
+\label{tab:distil}
+\begin{tabular}{lcc}
+\toprule
+ & \textbf{Teacher} & \textbf{Student} \\
+\midrule
+R@1        & 0.8745 & 0.7850 ($-$10.2\,pp) \\
+R@5        & 0.9540 & 0.9305 ($-$2.4\,pp)  \\
+Parameters & 46{,}560 & 16{,}688 ($-$64.2\,\%) \\
+FLOPs      & 1{,}847{,}808 & 522{,}496 ($-$71.7\,\%) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section*{4.\; Report Questions}
+
+\textbf{Q1 — Which backbone and why?} \textbf{SeparableCNN}: higher accuracy, 3$\times$ fewer params, 4$\times$ fewer FLOPs. The comparison is not perfectly controlled (BatchNorm present in separable, absent in standard), so the accuracy gap cannot be attributed solely to the convolution type. The efficiency gains, however, are unambiguous.
+
+\textbf{Q2 — Did the retrieval model learn meaningful similarity?} Yes. R@1\,=\,0.8745 is well above the 10\,\% chance baseline. The t-SNE (Figure~\ref{fig:tsne}) shows semantically coherent clusters; errors concentrate in the visually ambiguous top/dress group, confirming the model fails where the task is genuinely hard, not arbitrarily.
+
+\textbf{Q3 — How much performance preserved?} Pruning at 50\,\%: $-$0.25\,pp R@1 (theoretically $-$48.7\,\% FLOPs). Distillation: $-$10.2\,pp R@1 at $-$64.2\,\% params and $-$71.7\,\% real FLOPs. Pruning preserves quality better; distillation achieves larger actual size reduction.
+
+\textbf{Q4 — What would you deploy?} Depends on the binding constraint. \textit{Memory-constrained:} the distilled student (16{,}688 params, real 522{,}496 FLOPs, R@1\,=\,0.7850). \textit{Quality-priority:} the full Part B teacher or the 50\,\%-pruned variant — both have R@1\,$>$\,0.87, though the pruning FLOPs saving is only theoretical without sparse-kernel support. FLOPs alone should not drive the decision: SeparableCNN is already slower than StandardCNN in wall-clock time despite fewer FLOPs, so latency must be profiled on the actual target hardware before deployment.
+
+\section*{5.\; Run Instructions}
+
+Run in order from \texttt{ANN Final Project/}: \texttt{train\_part\_a.py} $\to$ \texttt{train\_part\_b.py} $\to$ \texttt{train\_part\_c\_pruning.py} $\to$ \texttt{train\_part\_c\_distillation.py} $\to$ \texttt{visualize\_embeddings.py} $\to$ \texttt{visualize\_retrieval.py}. Each step requires the previous checkpoint. Seeds are fixed (\texttt{SEED=42}); minor numerical differences may occur across hardware or library versions (Python 3.11, PyTorch 2.x, scikit-learn 1.5).
+
+\vspace{0.1cm}
+\begin{thebibliography}{9}
+\setlength{\itemsep}{0pt}
+\bibitem{chollet2017} Chollet, F.\ (2017). \textit{Xception: Deep Learning with Depthwise Separable Convolutions.} CVPR.
+\bibitem{howard2017} Howard, A.G., et al.\ (2017). \textit{MobileNets.} arXiv:1704.04861.
+\bibitem{hadsell2006} Hadsell, R., Chopra, S., LeCun, Y.\ (2006). \textit{Dimensionality Reduction by Learning an Invariant Mapping.} CVPR.
+\bibitem{schroff2015} Schroff, F., et al.\ (2015). \textit{FaceNet.} CVPR.
+\bibitem{hermans2017} Hermans, A., et al.\ (2017). \textit{In Defense of the Triplet Loss.} arXiv:1703.07737.
+\bibitem{park2019} Park, W., et al.\ (2019). \textit{Relational Knowledge Distillation.} CVPR.
+\end{thebibliography}
+
+\end{document}

@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Data and generated model artifacts
+data/
+checkpoints/
+*.pt
+*.pth
+
+# Submission/archive files
+submission/
+*.zip
+
+# Local/editor metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
